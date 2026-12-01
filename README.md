@@ -148,7 +148,7 @@ O módulo de segurança executa em **6 fases sequenciais** e gera um relatório 
 |---|---|---|
 | **A — Gerenciador nativo** | `apt-get -s dist-upgrade` + `grep security` / `dnf updateinfo security` | Security updates já empacotados pela distro |
 | **B — OSV.dev** | API REST por pacote com versão instalada | CVEs globais com CVSS score e versão de correção |
-| **C — Distro tracker** | Ubuntu USN (`ubuntu.com/security/cves.json`) ou Debian Security Tracker | CVEs específicos da distro não cobertos pelo OSV |
+| **C — Distro tracker** | _Removida na v2.2_ (listava CVEs sem considerar versão instalada → falsos positivos). Cobertura de distro agora via OSV com ecossistema `Debian:N`/`Ubuntu:N.04:LTS` e pacote-fonte | — |
 
 Os resultados das 3 fontes são **deduplicados por pacote**, mantendo a entrada de maior severidade.
 
@@ -226,7 +226,7 @@ Todos os arquivos de log são criados com permissão `600` (leitura restrita ao 
 
 | Distro | Gerenciador | system_manager | security_audit |
 |---|---|---|---|
-| Ubuntu / Debian | `apt` | Completo | Completo (USN + OSV + nativo) |
+| Ubuntu / Debian | `apt` | Completo | Completo (OSV querybatch + nativo) |
 | Fedora / RHEL 8+ | `dnf` | Completo | Parcial (OSV + nativo) |
 | CentOS / RHEL 7 | `yum` | Completo | Parcial (OSV + nativo) |
 | openSUSE | `zypper` | Completo | Parcial (OSV) |
@@ -254,3 +254,11 @@ sudo crontab -e
 # Auditoria de segurança todo domingo às 2h
 0 2 * * 0 /caminho/para/system_manager.sh --security-audit >> /var/log/security_audit/audit.log 2>&1
 ```
+
+## Changelog v2.2 (auditoria de segurança/performance)
+
+**Segurança/corretude:** `--dry-run --security-fix` e o ciclo de verificação agora respeitam dry-run; `--auto` não reinicia mais o host; severidade CVSS calculada a partir do vetor (antes sempre LOW); simulação `apt -s` não descarta mais erros; UFW inativo não aparece mais como ativo; SSH via `sshd -T`; novos checks (NOPASSWD, portas, reboot pendente, needrestart, unattended-upgrades); `curl` só HTTPS/TLS ≥ 1.2 com `-f`; `autoremove` removido da correção automática; apt não interativo no `--auto`.
+
+**Performance:** OSV via `/v1/querybatch` (1 requisição); estabilidade do relatório em lote (1 `dist-upgrade -s` + 1 `rdepends` em vez de ~1,2 s por pacote); cache de 24 h (`/var/cache/security_audit`); inventário em array associativo; log sem forks; `apt-get update` só se o índice tiver >6 h.
+
+**Testes:** `bash tests/selftest.sh` (sem root/rede).

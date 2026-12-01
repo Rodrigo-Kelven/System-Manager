@@ -15,10 +15,12 @@ set -euo pipefail
 # ================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if ! source "${SCRIPT_DIR}/security_audit.sh" 2>/dev/null; then
+if [ ! -r "${SCRIPT_DIR}/security_audit.sh" ]; then
     echo -e "\033[0;31m[ERRO]\033[0m security_audit.sh não encontrado em ${SCRIPT_DIR}" >&2
     exit 1
 fi
+# Sem 2>/dev/null: erros de sintaxe/carga do módulo precisam aparecer
+source "${SCRIPT_DIR}/security_audit.sh"
 
 # ================================================================
 # CONFIGURAÇÃO GLOBAL
@@ -29,6 +31,9 @@ LOG_FILE="/var/log/system_manager.log"
 DRY_RUN=false
 AUTO_MODE=false
 PKG="unknown"
+# Em modo automático (cron) o apt não pode travar em prompts de conffile/needrestart
+APT_ENV=""
+APT_OPTS=""
 
 # ================================================================
 # CORES
@@ -50,7 +55,9 @@ NC='\033[0m'
 log() {
     local msg="$1"
     echo -e "$msg"
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $(printf '%s' "$msg" | sed 's/\x1B\[[0-9;]*m//g')" >> "$LOG_FILE"
+    local plain="$msg"
+    while [[ "$plain" =~ $'\033'\[[0-9\;]*m ]]; do plain="${plain/"${BASH_REMATCH[0]}"/}"; done
+    printf '%(%Y-%m-%d %H:%M:%S)T - %s\n' -1 "$plain" >> "$LOG_FILE"
 }
 
 run_cmd() {
@@ -111,7 +118,8 @@ show_summary() {
     os=$(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "Desconhecido")
     kernel=$(uname -r)
     uptime_info=$(uptime -p 2>/dev/null || uptime)
-    ram=$(free -h | awk '/^Mem:/{printf "%s / %s (%.0f%% usado)", $3, $2, ($3/$2)*100}')
+    # free -b: unidades iguais (com -h, "900Mi/15Gi" dava 6000%)
+    ram=$(free -b | awk '/^Mem:/{printf "%.1fGiB / %.1fGiB (%.0f%% usado)", $3/2^30, $2/2^30, ($3/$2)*100}')
 
     log "\n${BOLD}${BLUE}📋 Resumo do sistema:${NC}"
     log "  ${BOLD}OS:${NC}      $os"
@@ -124,8 +132,9 @@ show_summary() {
 
 find_large_files() {
     log "\n${BLUE}🔍 Arquivos grandes (>500MB):${NC}"
-    find / -xdev -type f -size +500M -exec ls -lh {} \; 2>/dev/null \
-        | awk '{print $5 "\t" $9}' | sort -rh || true
+    # -printf: sem fork por arquivo e correto com espaços no nome
+    nice -n 19 ionice -c3 find / -xdev -type f -size +500M -printf '%s\t%p\n' 2>/dev/null \
+        | sort -rn | numfmt --field=1 --to=iec 2>/dev/null || true
 }
 
 check_services() {
@@ -136,6 +145,12 @@ check_services() {
 check_reboot_needed() {
     if [ -f /var/run/reboot-required ]; then
         log "\n${YELLOW}⚠️  Reinicialização necessária para aplicar atualizações.${NC}"
+        # Nunca reinicia sozinho em modo automático/cron: confirm() devolveria
+        # sempre "sim" e derrubaria o servidor sem ninguém acompanhar.
+        if [ "$AUTO_MODE" = true ]; then
+            log "${YELLOW}[AUTO]${NC} Reinício NÃO executado automaticamente — agende manualmente."
+            return 0
+        fi
         if confirm "Reiniciar agora?"; then
             reboot
         fi
@@ -149,7 +164,7 @@ check_reboot_needed() {
 update_repos() {
     log "\n${CYAN}🔄 Atualizando repositórios...${NC}"
     case "$PKG" in
-        apt)    run_cmd "apt update -y" ;;
+        apt)    run_cmd "${APT_ENV}apt-get update -y ${APT_OPTS}" ;;
         dnf)    run_cmd "dnf check-update || true" ;;
         yum)    run_cmd "yum check-update || true" ;;
         zypper) run_cmd "zypper refresh" ;;
@@ -160,7 +175,7 @@ update_repos() {
 upgrade_packages() {
     log "\n${CYAN}⬆️  Atualizando pacotes instalados...${NC}"
     case "$PKG" in
-        apt)    run_cmd "apt upgrade -y" ;;
+        apt)    run_cmd "${APT_ENV}apt-get upgrade -y ${APT_OPTS}" ;;
         dnf)    run_cmd "dnf upgrade -y" ;;
         yum)    run_cmd "yum update -y" ;;
         zypper) run_cmd "zypper update -y" ;;
@@ -171,7 +186,7 @@ upgrade_packages() {
 full_upgrade() {
     log "\n${CYAN}⬆️  Realizando upgrade completo do sistema...${NC}"
     case "$PKG" in
-        apt)    run_cmd "apt full-upgrade -y" ;;
+        apt)    run_cmd "${APT_ENV}apt-get full-upgrade -y ${APT_OPTS}" ;;
         dnf)    run_cmd "dnf distro-sync -y" ;;
         yum)    run_cmd "yum update -y" ;;
         zypper) run_cmd "zypper dist-upgrade -y" ;;
@@ -198,12 +213,14 @@ update_system() {
 
 clean_tmp() {
     log "\n${CYAN}🧹 Limpando /tmp (arquivos não acessados há +2 dias)...${NC}"
-    run_cmd "find /tmp -mindepth 1 -atime +2 -delete 2>/dev/null || true"
+    # Só arquivos regulares no mesmo filesystem: não toca em sockets
+    # (.X11-unix, systemd-private-*) nem em diretórios em uso
+    run_cmd "find /tmp -xdev -mindepth 1 -type f -atime +2 -delete 2>/dev/null || true"
 }
 
 clean_user_cache() {
     log "\n${CYAN}🧹 Limpando cache de usuários...${NC}"
-    run_cmd "find /home -mindepth 3 -maxdepth 3 -path '*/.cache/*' -not -path '*/.cache/thumbnails*' -delete 2>/dev/null || true"
+    run_cmd "find /home/*/.cache -xdev -mindepth 1 -type f -atime +7 -not -path '*/thumbnails/*' -delete 2>/dev/null || true"
 }
 
 clean_package_cache() {
@@ -658,12 +675,18 @@ for arg in "$@"; do
     esac
 done
 
+if [ "$AUTO_MODE" = true ]; then
+    APT_ENV="DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "
+    APT_OPTS="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+fi
+
 if [ "$SECURITY_AUDIT_MODE" = true ] || [ "$SECURITY_FIX_MODE" = true ]; then
     check_root
     detect_package_manager
     touch "$LOG_FILE" && chmod 600 "$LOG_FILE"
     if [ "$SECURITY_FIX_MODE" = true ]; then
-        run_security_audit false true
+        # DRY_RUN propagado: antes `--dry-run --security-fix` instalava de verdade
+        run_security_audit "$DRY_RUN" true
     else
         run_security_audit "$DRY_RUN" false
     fi

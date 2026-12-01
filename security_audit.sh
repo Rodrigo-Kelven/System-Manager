@@ -35,6 +35,7 @@ SA_STABILITY_THRESHOLD=5
 SA_TOTAL=0
 SA_OUTDATED=0
 SA_VULNERABLE=0
+SA_CVES=0
 SA_CRITICAL=0
 SA_HIGH=0
 SA_DEPRECATED=0
@@ -63,16 +64,18 @@ _sa_log() {
         AUDIT) color="$_M"  ;; STEP)  color="$_B"  ;;
     esac
     echo -e "${color}[${level}]${_NC} $msg"
-    # MELHORIA: garante diretório 700 e log 600 mesmo em chamadas repetidas
-    # (o README já documentava essa permissão, mas nada no código a aplicava
-    # de fato a este arquivo antes da 1ª escrita)
-    mkdir -p "$SA_AUDIT_DIR"
-    chmod 700 "$SA_AUDIT_DIR" 2>/dev/null || true
-    [ -f "$SA_LOG_FILE" ] || { touch "$SA_LOG_FILE"; chmod 600 "$SA_LOG_FILE"; }
-    printf '%s [%s] %s\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "$level" \
-        "$(printf '%s' "$msg" | sed 's/\x1B\[[0-9;]*m//g')" \
-        >> "$SA_LOG_FILE"
+    # Diretório 700 e log 600 preparados uma única vez (antes: 4-5 forks por linha)
+    if [ "${_SA_LOG_READY:-0}" != 1 ]; then
+        mkdir -p "$SA_AUDIT_DIR"
+        chmod 700 "$SA_AUDIT_DIR" 2>/dev/null || true
+        [ -f "$SA_LOG_FILE" ] || : > "$SA_LOG_FILE"
+        chmod 600 "$SA_LOG_FILE" 2>/dev/null || true
+        _SA_LOG_READY=1
+    fi
+    # Remove códigos ANSI só com builtins (sem fork de sed)
+    local plain="$msg"
+    while [[ "$plain" =~ $'\033'\[[0-9\;]*m ]]; do plain="${plain/"${BASH_REMATCH[0]}"/}"; done
+    printf '%(%Y-%m-%d %H:%M:%S)T [%s] %s\n' -1 "$level" "$plain" >> "$SA_LOG_FILE"
 }
 
 _sa_progress() {
@@ -88,10 +91,68 @@ _sa_progress() {
     return 0
 }
 
-# curl seguro: retorna fallback em vez de falhar
+# curl seguro: só HTTPS/TLS>=1.2, falha em HTTP >=400 (-f) e devolve fallback
 _sa_curl() {
     local fallback="${1}"; shift
-    curl -s --connect-timeout 4 --max-time 10 "$@" 2>/dev/null || echo "$fallback"
+    curl -fsS --proto '=https' --tlsv1.2 --connect-timeout 4 --max-time 10 "$@" 2>/dev/null \
+        || echo "$fallback"
+}
+
+# Verificação rápida de conectividade (substitui o download de all.json)
+_sa_online() {
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' --proto '=https' --tlsv1.2 \
+        --connect-timeout 4 --max-time 6 "$1" 2>/dev/null) || code=000
+    [ "$code" != "000" ]
+}
+
+# GET com cache em disco (TTL 24h) — evita refazer consultas idênticas
+SA_CACHE_DIR="/var/cache/security_audit"
+SA_CACHE_TTL_MIN=1440
+_sa_cached_get() {
+    local fallback="$1" url="$2" key f
+    key=$(printf '%s' "$url" | cksum | awk '{print $1}')
+    f="${SA_CACHE_DIR}/${key}.json"
+    if [ -s "$f" ] && [ -z "$(find "$f" -mmin +"$SA_CACHE_TTL_MIN" 2>/dev/null)" ]; then
+        cat "$f"; return 0
+    fi
+    local data
+    data=$(_sa_curl "" "$url")
+    if [ -n "$data" ]; then
+        mkdir -p "$SA_CACHE_DIR" && chmod 700 "$SA_CACHE_DIR" 2>/dev/null
+        printf '%s' "$data" > "$f" 2>/dev/null && chmod 600 "$f" 2>/dev/null
+        printf '%s' "$data"
+    else
+        echo "$fallback"
+    fi
+}
+
+# CVSS v3.x: vetor -> nota base (awk). Aceita também nota numérica pura.
+_sa_cvss_score() {
+    local v="$1"
+    if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then echo "$v"; return; fi
+    [[ "$v" == CVSS:3* ]] || { echo "0"; return; }
+    LC_ALL=C awk -v vec="$v" 'BEGIN{
+        n=split(vec,p,"/"); for(i=2;i<=n;i++){split(p[i],kv,":"); m[kv[1]]=kv[2]}
+        av=(m["AV"]=="N")?.85:(m["AV"]=="A")?.62:(m["AV"]=="L")?.55:.2
+        ac=(m["AC"]=="L")?.77:.44
+        sc=(m["S"]=="C")
+        pr=(m["PR"]=="N")?.85:(m["PR"]=="L")?(sc?.68:.62):(sc?.5:.27)
+        ui=(m["UI"]=="N")?.85:.62
+        c=(m["C"]=="H")?.56:(m["C"]=="L")?.22:0
+        i=(m["I"]=="H")?.56:(m["I"]=="L")?.22:0
+        a=(m["A"]=="H")?.56:(m["A"]=="L")?.22:0
+        iss=1-(1-c)*(1-i)*(1-a)
+        imp=sc?7.52*(iss-.029)-3.25*((iss-.02)^15):6.42*iss
+        ex=8.22*av*ac*pr*ui
+        if(imp<=0){print "0.0"; exit}
+        s=sc?1.08*(imp+ex):imp+ex; if(s>10)s=10
+        r=int(s*10); if(r<s*10-1e-9)r++; printf "%.1f\n", r/10
+    }'
+}
+
+_sa_sev_label() {
+    LC_ALL=C awk -v s="${1:-0}" 'BEGIN{ print (s>=9)?"CRITICAL":(s>=7)?"HIGH":(s>=4)?"MEDIUM":(s>0)?"LOW":"MEDIUM" }'
 }
 
 # Limpeza do diretório temporário
@@ -105,18 +166,21 @@ trap _sa_cleanup EXIT
 # positivos/negativos. awk com comparação de string ($1==p) é exato e
 # também evita o pipe extra grep|awk que existia em vários pontos.
 # ------------------------------------------------------------------
-_sa_installed_line() {
-    local pkg_name="$1"
-    awk -F'\t' -v p="$pkg_name" '$1==p{print; exit}' "${SA_TMP_DIR}/installed.txt" 2>/dev/null
+# Inventário carregado uma vez num array associativo (antes: awk sobre
+# ~2300 linhas a cada consulta). Chave exata, sem regex.
+declare -gA SA_INSTALLED=()
+
+_sa_load_installed() {
+    SA_INSTALLED=()
+    local n v
+    while IFS=$'\t' read -r n v; do
+        [ -n "$n" ] && SA_INSTALLED["$n"]="$v"
+    done < "${SA_TMP_DIR}/installed.txt"
 }
 
-_sa_installed_version() {
-    _sa_installed_line "$1" | awk -F'\t' '{print $2}'
-}
-
-_sa_is_installed() {
-    [ -n "$(_sa_installed_line "$1")" ]
-}
+_sa_installed_version() { printf '%s' "${SA_INSTALLED[$1]-}"; }
+_sa_is_installed()      { [[ -n "${SA_INSTALLED[$1]+x}" ]]; }
+_sa_installed_line()    { _sa_is_installed "$1" && printf '%s\t%s\n' "$1" "${SA_INSTALLED[$1]}"; return 0; }
 
 # ================================================================
 # VERIFICAÇÃO DE DEPENDÊNCIAS
@@ -170,6 +234,7 @@ sa_collect_installed() {
     esac
 
     SA_TOTAL=$(wc -l < "$outfile")
+    _sa_load_installed
     _sa_log "OK" "Pacotes instalados: ${_BOLD}${SA_TOTAL}${_NC}"
 }
 
@@ -215,7 +280,7 @@ sa_fetch_eol_data() {
     fi
 
     # Testa conectividade
-    if ! _sa_curl "" "https://endoflife.date/api/all.json" | grep -q '\[' 2>/dev/null; then
+    if ! _sa_online "https://endoflife.date"; then
         _sa_log "WARN" "Sem acesso a endoflife.date — verificação dinâmica de EOL desabilitada."
         return 0
     fi
@@ -262,7 +327,7 @@ sa_fetch_eol_data() {
 
         # Busca dados de EOL para o produto
         local eol_data
-        eol_data=$(_sa_curl "[]" "https://endoflife.date/api/${product}.json")
+        eol_data=$(_sa_cached_get "[]" "https://endoflife.date/api/${product}.json")
 
         if ! echo "$eol_data" | grep -q '"eol"'; then
             continue
@@ -357,279 +422,161 @@ _sa_static_deprecated_fallback() {
 }
 
 # ================================================================
-# FASE 2B — CVE via OSV.dev + Ubuntu USN + Debian Security Tracker
-# Melhoria 2: múltiplas fontes de CVE com cobertura complementar
+# FASE 2B — Vulnerabilidades: advisories nativos + OSV.dev (querybatch)
+#
+# Formato unificado (8 campos, separador '|'):
+#   pacote|id|fonte|severidade|cvss|versão_instalada|versão_corrigida|origem
+#
+# As fontes "Ubuntu USN" e "Debian Security Tracker" por pacote foram
+# removidas: listavam CVEs sem considerar versão instalada nem se já estavam
+# corrigidos (falsos positivos em massa, severidade fixa e mapeamento
+# invertido). A cobertura de distro vem do OSV (ecossistema Debian/Ubuntu
+# com a versão do pacote-fonte) e dos advisories nativos do gerenciador.
 # ================================================================
 
 sa_fetch_vulnerabilities() {
     local outfile="${SA_TMP_DIR}/vulns.txt"
-    > "$outfile"
+    : > "$outfile"
 
-    # MELHORIA: atualiza o índice de pacotes antes de analisar advisories
-    # nativos. `apt-get -s dist-upgrade` e `dnf/yum check-update` refletem
-    # apenas o cache local — sem isto, um servidor cujo cron de `apt update`
-    # falhou silenciosamente há dias reportaria "0 vulnerabilidades" mesmo
-    # com CVEs corrigidos há semanas no repositório. É somente leitura de
-    # metadados (não instala nada), por isso é seguro mesmo com --dry-run.
-    _sa_log "STEP" "Atualizando índice de pacotes (metadados apenas)..."
+    # Índice atualizado só se estiver velho (>6h): evita rede/lock do dpkg a
+    # cada auditoria. Somente metadados — seguro mesmo em --dry-run.
+    _sa_log "STEP" "Verificando índice de pacotes (metadados apenas)..."
     case "$SA_PKG" in
-        apt)    apt-get update -qq >> "$SA_LOG_FILE" 2>&1 || _sa_log "WARN" "  Falha ao atualizar índice apt — resultados podem refletir cache desatualizado." ;;
+        apt)
+            local stamp=/var/lib/apt/periodic/update-success-stamp
+            if [ -n "$(find "$stamp" -mmin -360 2>/dev/null)" ]; then
+                _sa_log "INFO" "  Índice apt recente (<6h) — não atualizado."
+            else
+                apt-get update -qq >> "$SA_LOG_FILE" 2>&1 || _sa_log "WARN" "  Falha ao atualizar índice apt — resultados podem refletir cache desatualizado."
+            fi ;;
         dnf)    dnf makecache -q >> "$SA_LOG_FILE" 2>&1 || true ;;
         yum)    yum makecache -q >> "$SA_LOG_FILE" 2>&1 || true ;;
         zypper) zypper --non-interactive refresh >> "$SA_LOG_FILE" 2>&1 || true ;;
     esac
 
-    if ! command -v curl >/dev/null 2>&1; then
-        _sa_log "WARN" "curl ausente — verificação de CVE online desabilitada."
-        return 0
-    fi
-
-    # --- Fonte A: Gerenciador nativo (mais confiável, sempre primeiro) ---
+    # Fonte A: nativo (não depende de rede externa nem de curl)
     _sa_fetch_native_advisories "$outfile"
 
-    # --- Fonte B: OSV.dev ---
-    _sa_fetch_osv "$outfile"
+    # Fonte B: OSV.dev (precisa de curl e jq)
+    if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        _sa_fetch_osv "$outfile"
+    else
+        _sa_log "WARN" "curl/jq ausentes — consulta OSV.dev desabilitada (apenas advisories nativos)."
+    fi
 
-    # --- Fonte C: Ubuntu USN / Debian Security Tracker ---
-    _sa_fetch_distro_tracker "$outfile"
-
-    # Deduplica por pacote mantendo a entrada de maior severidade
-    sort -t'|' -k1,1 -k5,5rn "$outfile" 2>/dev/null \
-        | awk -F'|' '!seen[$1]++' \
-        > "${SA_TMP_DIR}/vulns_dedup.txt" || true
+    # Deduplica por pacote+id mantendo a maior severidade (antes: 1 CVE por pacote)
+    sort -t'|' -k1,1 -k2,2 -k5,5rn "$outfile" 2>/dev/null \
+        | awk -F'|' '!seen[$1"|"$2]++' > "${SA_TMP_DIR}/vulns_dedup.txt" || true
     mv "${SA_TMP_DIR}/vulns_dedup.txt" "$outfile"
 
-    SA_VULNERABLE=$(wc -l < "$outfile")
-    _sa_log "OK" "Vulnerabilidades únicas detectadas (total combinado): ${_BOLD}${SA_VULNERABLE}${_NC}"
+    SA_VULNERABLE=$(cut -d'|' -f1 "$outfile" | sort -u | wc -l)
+    SA_CVES=$(wc -l < "$outfile")
+    _sa_log "OK" "Pacotes vulneráveis: ${_BOLD}${SA_VULNERABLE}${_NC} (${SA_CVES} advisory/CVE no total)"
 }
 
 _sa_fetch_native_advisories() {
     local outfile="$1"
     _sa_log "STEP" "Fonte A: Security advisories do gerenciador nativo..."
-    local count=0
 
     case "$SA_PKG" in
         apt)
-            while IFS= read -r line; do
-                local pkg
-                pkg=$(echo "$line" | awk '{print $2}')
-                echo "${pkg}|native|SECURITY_UPDATE|HIGH|7.0|Atualização de segurança disponível no repositório|apt" >> "$outfile"
-                count=$(( count + 1 ))
-            done < <(apt-get -s dist-upgrade 2>/dev/null | grep "^Inst" | grep -i "security" || true)
+            apt-get -s dist-upgrade 2>/dev/null | grep -i "^Inst.*security" \
+                | awk '{ if ($3 ~ /^\[/) { o=$3; n=$4 } else { o=""; n=$3 }
+                         gsub(/[\[\]]/,"",o); sub(/^\(/,"",n)
+                         print $2"|native|SECURITY_UPDATE|HIGH|7.0|"o"|"n"|apt" }' >> "$outfile" || true
             ;;
-        dnf)
-            while IFS= read -r line; do
-                local pkg advisory severity
-                pkg=$(echo "$line"      | awk '{print $3}')
-                advisory=$(echo "$line" | awk '{print $1}')
-                severity=$(echo "$line" | awk '{print $2}')
-                echo "${pkg}|${advisory}|DNF_ADVISORY|${severity}|0|DNF Security Advisory|dnf" >> "$outfile"
-                count=$(( count + 1 ))
-            done < <(dnf updateinfo list security 2>/dev/null | grep -v "^$\|^Last\|^Loaded" || true)
-            ;;
-        yum)
-            while IFS= read -r line; do
-                local pkg advisory severity
-                pkg=$(echo "$line"      | awk '{print $3}')
-                advisory=$(echo "$line" | awk '{print $1}')
-                severity=$(echo "$line" | awk '{print $2}')
-                echo "${pkg}|${advisory}|YUM_ADVISORY|${severity}|0|YUM Security Advisory|yum" >> "$outfile"
-                count=$(( count + 1 ))
-            done < <(yum updateinfo list security 2>/dev/null | grep -v "^$\|^Loaded\|^Last" || true)
+        dnf|yum)
+            "$SA_PKG" updateinfo list security 2>/dev/null \
+                | awk -v mgr="$SA_PKG" 'NF>=3 && $1 ~ /^[A-Z]+-[0-9]/ {
+                    s=toupper(substr($2,1,1))
+                    sev=(s=="C")?"CRITICAL":(s=="I")?"HIGH":(s=="M")?"MEDIUM":"LOW"
+                    print $3"|"$1"|ADVISORY|"sev"|0||latest|"mgr }' >> "$outfile" || true
             ;;
     esac
+    _sa_log "OK" "  Fonte A (nativo): $(wc -l < "$outfile") advisory(s)"
+}
 
-    _sa_log "OK" "  Fonte A (nativo): ${count} advisory(s)"
+# Ecossistema OSV a partir do /etc/os-release (vazio se não suportado)
+_sa_osv_ecosystem() {
+    local id ver
+    id=$(. /etc/os-release 2>/dev/null; echo "${ID:-}")
+    ver=$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID:-}")
+    case "$id" in
+        debian) [ -n "$ver" ] && echo "Debian:${ver}" ;;
+        ubuntu) if [[ "$ver" =~ ^[0-9]+\.04$ ]] && (( ${ver%%.*} % 2 == 0 )); then
+                    echo "Ubuntu:${ver}:LTS"
+                else echo "Ubuntu:${ver}"; fi ;;
+    esac
 }
 
 _sa_fetch_osv() {
-    local outfile="$1"
-    _sa_log "STEP" "Fonte B: OSV.dev (Open Source Vulnerabilities)..."
+    local outfile="$1" before
+    before=$(wc -l < "$outfile")
+    _sa_log "STEP" "Fonte B: OSV.dev (querybatch)..."
 
-    if ! _sa_curl "" "https://api.osv.dev" | grep -q "." 2>/dev/null; then
-        _sa_log "WARN" "  Sem acesso a api.osv.dev — pulando."
+    if [ "$SA_PKG" != "apt" ]; then
+        _sa_log "INFO" "  OSV só é consultado em Debian/Ubuntu (ecossistema com nome do pacote-fonte)."
         return 0
+    fi
+    local eco; eco=$(_sa_osv_ecosystem)
+    if [ -z "$eco" ]; then
+        _sa_log "INFO" "  Distro sem ecossistema OSV mapeado — pulando."; return 0
+    fi
+    if ! _sa_online "https://api.osv.dev"; then
+        _sa_log "WARN" "  Sem acesso a api.osv.dev — pulando."; return 0
     fi
 
     local critical_pkgs=(
-        "openssl" "libssl3" "libssl1.1" "libssl1.0" "libssl-dev"
-        "openssh-server" "openssh-client" "openssh"
-        "bash" "sudo" "glibc" "libc6" "libc-bin"
-        "linux-image" "linux-libc-dev"
-        "curl" "libcurl4" "libcurl3" "wget"
-        "nginx" "apache2" "httpd" "lighttpd"
-        "mysql-server" "mysql-client" "postgresql" "mariadb-server"
-        "php" "php-common" "python3" "python3-minimal" "nodejs"
-        "git" "git-core" "systemd" "systemd-sysv" "dbus"
-        "nss" "libnss3" "libgnutls30" "libgcrypt20"
-        "zip" "unzip" "tar" "gzip" "bzip2" "xz-utils"
-        "vim" "vim-common" "nano" "less"
-        "rsync" "samba" "nfs-kernel-server"
-        "docker" "docker-ce" "containerd"
+        openssl libssl3 libssl1.1 libssl-dev openssh-server openssh-client
+        bash sudo libc6 libc-bin linux-libc-dev curl libcurl4 libcurl3 wget
+        nginx apache2 lighttpd mysql-server mysql-client postgresql mariadb-server
+        php-common python3 python3-minimal nodejs git systemd systemd-sysv dbus
+        libnss3 libgnutls30 libgcrypt20 zip unzip tar gzip bzip2 xz-utils
+        vim vim-common nano less rsync samba nfs-kernel-server docker.io
+        docker-ce containerd
     )
 
-    local ecosystem="Debian"
-    case "$SA_PKG" in
-        dnf|yum) ecosystem="Red Hat" ;;
-        zypper)  ecosystem="openSUSE" ;;
-    esac
+    # bin \t src \t srcver  (OSV usa o pacote-fonte e a versão do fonte)
+    local present=() p
+    for p in "${critical_pkgs[@]}"; do _sa_is_installed "$p" && present+=("$p"); done
+    [ "${#present[@]}" -eq 0 ] && { _sa_log "OK" "  Fonte B (OSV.dev): 0 pacotes críticos instalados"; return 0; }
 
-    local checked=0 total=${#critical_pkgs[@]} osv_count=0
+    local qfile="${SA_TMP_DIR}/osv_queries.tsv"
+    dpkg-query -W -f='${Package}\t${source:Package}\t${source:Version}\n' "${present[@]}" 2>/dev/null \
+        | awk -F'\t' '!s[$2]++' > "$qfile"
 
-    for cp in "${critical_pkgs[@]}"; do
-        checked=$(( checked + 1 ))
-        _sa_progress "$checked" "$total" "OSV.dev"
+    local resp
+    resp=$(jq -Rn --arg eco "$eco" \
+        '[inputs|split("\t")|{package:{name:.[1],ecosystem:$eco},version:.[2]}]|{queries:.}' < "$qfile" \
+        | _sa_curl '{"results":[]}' -H "Content-Type: application/json" \
+            --data-binary @- "https://api.osv.dev/v1/querybatch")
 
-        # Verifica se está instalado (comparação exata)
-        local installed_line
-        installed_line=$(_sa_installed_line "$cp") || true
-        [ -z "$installed_line" ] && continue
+    # índice_da_query \t id  (máx. 5 por pacote)
+    local hits="${SA_TMP_DIR}/osv_hits.tsv"
+    printf '%s' "$resp" | jq -r '.results|to_entries[]|.key as $k|(.value.vulns//[])[:5][]|"\($k)\t\(.id)"' \
+        > "$hits" 2>/dev/null || : > "$hits"
 
-        local pkg_version
-        pkg_version=$(echo "$installed_line" | awk -F'\t' '{print $2}')
-
-        local payload response
-        payload="{\"version\":\"${pkg_version}\",\"package\":{\"name\":\"${cp}\",\"ecosystem\":\"${ecosystem}\"}}"
-        response=$(_sa_curl '{"vulns":[]}' \
-            -H "Content-Type: application/json" \
-            -d "$payload" \
-            "https://api.osv.dev/v1/query")
-
-        [[ "$response" == *'"vulns"'* ]] || continue
-
-        if command -v jq >/dev/null 2>&1; then
-            local vuln_count
-            vuln_count=$(echo "$response" | jq '.vulns | length' 2>/dev/null) || vuln_count=0
-            [ "${vuln_count:-0}" -eq 0 ] && continue
-
-            # Itera cada vulnerabilidade individualmente
-            local i
-            for (( i=0; i<vuln_count && i<5; i++ )); do
-                local cve_id severity_score severity_type fixed_version
-                cve_id=$(echo "$response" | jq -r ".vulns[$i].id // \"UNKNOWN\"" 2>/dev/null) || cve_id="UNKNOWN"
-                severity_score=$(echo "$response" | jq -r \
-                    ".vulns[$i].severity[]? | select(.type==\"CVSS_V3\") | .score" \
-                    2>/dev/null | head -1) || severity_score=""
-                [ -z "$severity_score" ] && severity_score=$(echo "$response" | jq -r \
-                    ".vulns[$i].severity[0]?.score // \"N/A\"" 2>/dev/null || echo "N/A")
-
-                # Extrai versão corrigida do affected[].ranges
-                fixed_version=$(echo "$response" | jq -r \
-                    ".vulns[$i].affected[]?.ranges[]?.events[]? | select(.fixed != null) | .fixed" \
-                    2>/dev/null | head -1) || fixed_version=""
-                [ -z "$fixed_version" ] && fixed_version="latest"
-
-                local cvss_num
-                cvss_num=$(echo "$severity_score" | grep -o '[0-9]*\.[0-9]*' | head -1 || echo "0")
-                local sev_label="MEDIUM"
-                if command -v bc >/dev/null 2>&1; then
-                    if   (( $(echo "$cvss_num >= 9.0" | bc -l 2>/dev/null || echo 0) )); then sev_label="CRITICAL"
-                    elif (( $(echo "$cvss_num >= 7.0" | bc -l 2>/dev/null || echo 0) )); then sev_label="HIGH"
-                    elif (( $(echo "$cvss_num >= 4.0" | bc -l 2>/dev/null || echo 0) )); then sev_label="MEDIUM"
-                    else sev_label="LOW"
-                    fi
-                fi
-
-                echo "${cp}|${cve_id}|OSV|${sev_label}|${cvss_num}|${pkg_version}|${fixed_version}|osv" >> "$outfile"
-                osv_count=$(( osv_count + 1 ))
-            done
-        else
-            # Sem jq
-            if echo "$response" | grep -q '"id"'; then
-                local cve_id
-                cve_id=$(echo "$response" | grep -o '"CVE-[0-9-]*"' | head -1 | tr -d '"') || cve_id="UNKNOWN"
-                [ -n "$cve_id" ] && \
-                    echo "${cp}|${cve_id}|OSV|MEDIUM|5.0|${pkg_version}|latest|osv" >> "$outfile" && \
-                    osv_count=$(( osv_count + 1 ))
-            fi
-        fi
-    done
-    echo ""
-    _sa_log "OK" "  Fonte B (OSV.dev): ${osv_count} CVE(s)"
-}
-
-_sa_fetch_distro_tracker() {
-    local outfile="$1"
-    _sa_log "STEP" "Fonte C: Distro Security Tracker (USN/DSA)..."
-    local count=0
-
-    # Detecta distro
-    local distro_id
-    distro_id=$(grep "^ID=" /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]') || distro_id=""
-
-    case "$distro_id" in
-        ubuntu)
-            # Ubuntu Security Notices: API JSON por pacote
-            # https://ubuntu.com/security/cves?package=PKG&limit=5
-            local key_pkgs=("openssl" "openssh-server" "bash" "sudo" "curl" "nginx" "apache2" "python3" "git" "systemd")
-            for pkg in "${key_pkgs[@]}"; do
-                _sa_is_installed "$pkg" || continue
-
-                local usn_data
-                usn_data=$(_sa_curl '{"notices":[]}' \
-                    "https://ubuntu.com/security/cves.json?package=${pkg}&limit=5&order=oldest-fixed")
-
-                if command -v jq >/dev/null 2>&1 && echo "$usn_data" | jq -e '.cves | length > 0' >/dev/null 2>&1; then
-                    local installed_version
-                    installed_version=$(_sa_installed_version "$pkg")
-
-                    local cve_count
-                    cve_count=$(echo "$usn_data" | jq '.cves | length' 2>/dev/null || echo 0)
-                    local i
-                    for (( i=0; i<cve_count && i<3; i++ )); do
-                        local cve_id severity description
-                        cve_id=$(echo "$usn_data" | jq -r ".cves[$i].name // \"UNKNOWN\"" 2>/dev/null)
-                        severity=$(echo "$usn_data" | jq -r ".cves[$i].ubuntu_description // \"N/A\"" 2>/dev/null | head -c 80)
-                        description="Ubuntu Security Notice"
-
-                        # Verifica se CVE já está nos resultados (deduplicação prévia, comparação exata)
-                        awk -F'|' -v p="$pkg" -v c="$cve_id" '$1==p && $2==c{found=1} END{exit !found}' "$outfile" 2>/dev/null && continue
-
-                        echo "${pkg}|${cve_id}|USN|MEDIUM|5.0|${installed_version}|latest|ubuntu_usn" >> "$outfile"
-                        count=$(( count + 1 ))
-                    done
-                fi
-            done
-            ;;
-
-        debian)
-            # Debian Security Tracker JSON
-            # https://security-tracker.debian.org/tracker/data/json — arquivo grande, usa por pacote
-            local key_pkgs=("openssl" "openssh" "bash" "sudo" "curl" "nginx" "apache2" "python3" "git" "systemd")
-            for pkg in "${key_pkgs[@]}"; do
-                _sa_is_installed "$pkg" || continue
-
-                local dsa_data
-                dsa_data=$(_sa_curl '{}' \
-                    "https://security-tracker.debian.org/tracker/data/json/source/${pkg}")
-
-                if command -v jq >/dev/null 2>&1 && echo "$dsa_data" | jq -e 'keys | length > 0' >/dev/null 2>&1; then
-                    local installed_version
-                    installed_version=$(_sa_installed_version "$pkg")
-
-                    while IFS= read -r cve_id; do
-                        awk -F'|' -v p="$pkg" -v c="$cve_id" '$1==p && $2==c{found=1} END{exit !found}' "$outfile" 2>/dev/null && continue
-                        local urgency
-                        urgency=$(echo "$dsa_data" | jq -r ".\"${cve_id}\".urgency // \"low\"" 2>/dev/null | head -1)
-                        local sev="MEDIUM"
-                        case "$urgency" in
-                            high|unimportant) sev="HIGH" ;;
-                            medium)           sev="MEDIUM" ;;
-                            low|*)            sev="LOW" ;;
-                        esac
-                        echo "${pkg}|${cve_id}|DSA|${sev}|5.0|${installed_version}|latest|debian_tracker" >> "$outfile"
-                        count=$(( count + 1 ))
-                    done < <(echo "$dsa_data" | jq -r 'keys[]' 2>/dev/null | head -5 || true)
-                fi
-            done
-            ;;
-
-        *)
-            _sa_log "INFO" "  Distro tracker: sem suporte direto para '${distro_id}' — usando apenas OSV.dev e nativo."
-            ;;
-    esac
-
-    _sa_log "OK" "  Fonte C (distro tracker): ${count} CVE(s) adicionais"
+    local idx id bin src detail score fixed sev inst osv_count=0
+    local total; total=$(wc -l < "$hits"); local n=0
+    while IFS=$'\t' read -r idx id; do
+        n=$((n+1)); _sa_progress "$n" "$total" "OSV detalhes"
+        bin=$(sed -n "$((idx+1))p" "$qfile" | cut -f1)
+        src=$(sed -n "$((idx+1))p" "$qfile" | cut -f2)
+        detail=$(_sa_cached_get '{}' "https://api.osv.dev/v1/vulns/${id}")
+        IFS=$'\t' read -r _ score fixed < <(printf '%s' "$detail" | jq -r --arg src "$src" '
+            [.id,
+             ((.severity//[])|map(select(.type|startswith("CVSS_V3")))|.[0].score // ""),
+             ((.affected//[])|map(select(.package.name==$src))|.[0].ranges // []
+                |map(.events//[]|map(.fixed//empty))|flatten|.[0] // "latest")]|@tsv' 2>/dev/null) || true
+        score=$(_sa_cvss_score "${score:-}")
+        sev=$(_sa_sev_label "$score")
+        [ "$score" = "0" ] && score="N/A"
+        inst=$(_sa_installed_version "$bin")
+        echo "${bin}|${id}|OSV|${sev}|${score}|${inst}|${fixed:-latest}|osv" >> "$outfile"
+        osv_count=$((osv_count+1))
+    done < "$hits"
+    [ "$total" -gt 0 ] && echo ""
+    _sa_log "OK" "  Fonte B (OSV.dev): ${osv_count} CVE(s) em $(wc -l < "$qfile") pacote(s)-fonte consultado(s)"
 }
 
 # ================================================================
@@ -643,11 +590,11 @@ sa_analyze_stability() {
     local dependents_count=0 risk_level="LOW"
     local sim_conflicts="" sim_removals=0
 
-    # Conta dependentes reversos
     case "$SA_PKG" in
         apt)
-            dependents_count=$(apt-cache rdepends "$pkg_name" 2>/dev/null \
-                | grep -v "^$\|Reverse\|${pkg_name}" | wc -l) || dependents_count=0
+            # --installed: só dependentes realmente instalados; -F evita regex
+            dependents_count=$(apt-cache rdepends --installed "$pkg_name" 2>/dev/null \
+                | awk 'NR>2 && /^ /' | wc -l) || dependents_count=0
             ;;
         dnf|yum)
             dependents_count=$(rpm -q --whatrequires "$pkg_name" 2>/dev/null \
@@ -655,35 +602,71 @@ sa_analyze_stability() {
             ;;
     esac
 
-    # Melhoria 4: simulação do upgrade para detectar conflitos reais
+    # Simulação real. A saída é SEMPRE preservada: antes, `|| sim_output=""`
+    # descartava justamente as mensagens de erro (held broken packages etc.).
     if [ "$SA_PKG" = "apt" ]; then
-        local sim_output
-        if [ -n "$new_version" ]; then
-            sim_output=$(apt-get -s install "${pkg_name}=${new_version}" 2>&1) || sim_output=""
-        else
-            sim_output=$(apt-get -s install "$pkg_name" 2>&1) || sim_output=""
-        fi
+        local sim_output sim_rc target="$pkg_name"
+        [ -n "$new_version" ] && [ "$new_version" != "latest" ] && target="${pkg_name}=${new_version}"
+        sim_output=$(apt-get -s install "$target" 2>&1) && sim_rc=0 || sim_rc=$?
 
-        sim_conflicts=$(echo "$sim_output" | grep -i "conflict\|broken\|held back\|not installable" || true)
-        sim_removals=$(echo "$sim_output" | grep -c "^Remv " || true)
+        sim_conflicts=$(printf '%s\n' "$sim_output" | grep -iE "^E:|conflict|broken|held back|not installable" | head -3 | tr '\n|' '; ' || true)
+        sim_removals=$(printf '%s\n' "$sim_output" | grep -c "^Remv " || true)
 
-        # Se simulação detectou conflitos, eleva o risco automaticamente
-        if [ -n "$sim_conflicts" ]; then
-            echo "${dependents_count}|CRITICAL|CONFLICT_DETECTED|${sim_conflicts}"
+        if [ "$sim_rc" -ne 0 ] || [ -n "$sim_conflicts" ]; then
+            echo "${dependents_count}|CRITICAL|CONFLICT_DETECTED|${sim_conflicts:-apt-get -s retornou ${sim_rc}}"
             return 0
         fi
-        if [ "$sim_removals" -gt 3 ]; then
+        if [ "${sim_removals:-0}" -gt 3 ]; then
             echo "${dependents_count}|HIGH|${sim_removals}_REMOVALS|"
             return 0
         fi
     fi
 
-    if   [ "$dependents_count" -gt $(( SA_STABILITY_THRESHOLD * 4 )) ]; then risk_level="CRITICAL"
-    elif [ "$dependents_count" -gt $(( SA_STABILITY_THRESHOLD * 2 )) ]; then risk_level="HIGH"
-    elif [ "$dependents_count" -gt "$SA_STABILITY_THRESHOLD" ];          then risk_level="MEDIUM"
-    fi
+    echo "$(_sa_risk_from_deps "$dependents_count")"
+    return 0
+}
 
-    echo "${dependents_count}|${risk_level}||"
+_sa_risk_from_deps() {
+    local n="$1" r="LOW"
+    if   [ "$n" -gt $(( SA_STABILITY_THRESHOLD * 4 )) ]; then r="CRITICAL"
+    elif [ "$n" -gt $(( SA_STABILITY_THRESHOLD * 2 )) ]; then r="HIGH"
+    elif [ "$n" -gt "$SA_STABILITY_THRESHOLD" ];          then r="MEDIUM"
+    fi
+    echo "${n}|${r}||"
+}
+
+# --- Versão rápida para o relatório (apt) ---------------------------
+# Em vez de `rdepends` + `apt-get -s install` POR pacote (~1,2s cada),
+# faz 1 simulação de dist-upgrade e 1 chamada de rdepends para todos.
+declare -gA SA_RDEPS=() SA_HELD=()
+SA_BULK_REMOVALS=0
+
+sa_prepare_bulk_stability() {
+    SA_RDEPS=(); SA_HELD=(); SA_BULK_REMOVALS=0
+    [ "$SA_PKG" = "apt" ] || return 0
+    [ -s "${SA_TMP_DIR}/outdated.txt" ] || return 0
+
+    local sim; sim=$(apt-get -s dist-upgrade 2>&1) || true
+    SA_BULK_REMOVALS=$(printf '%s\n' "$sim" | grep -c "^Remv " || true)
+    local p
+    while read -r p; do [ -n "$p" ] && SA_HELD["$p"]=1; done < <(
+        printf '%s\n' "$sim" | awk '/kept back:/{f=1;next} f&&/^ /{for(i=1;i<=NF;i++)print $i;next} {f=0}')
+
+    local n c
+    while IFS=$'\t' read -r n c; do SA_RDEPS["$n"]="$c"; done < <(
+        # shellcheck disable=SC2046
+        apt-cache rdepends --installed $(cut -f1 "${SA_TMP_DIR}/outdated.txt" | tr '\n' ' ') 2>/dev/null \
+        | awk '/^Reverse Depends:/{next} /^[^ ]/{cur=$1; cnt[cur]+=0; next} /^ /{cnt[cur]++}
+               END{for(p in cnt) print p"\t"cnt[p]}')
+}
+
+sa_analyze_stability_bulk() {
+    local pkg_name="$1"
+    if [ "${SA_HELD[$pkg_name]+x}" ]; then
+        echo "${SA_RDEPS[$pkg_name]:-0}|CRITICAL|CONFLICT_DETECTED|kept back"
+        return 0
+    fi
+    _sa_risk_from_deps "${SA_RDEPS[$pkg_name]:-0}"
 }
 
 # ================================================================
@@ -749,6 +732,29 @@ sa_resolve_safe_version() {
     echo "${safe_version}|${method}"
 }
 
+# Cache em memória (resolver versão segura custa 2-3 `apt-cache madison`).
+# Chamar SEM $(...) — usa globais para não perder o cache em subshell.
+declare -gA SA_SAFE_CACHE=()
+SA_SAFE_VER=""; SA_SAFE_METHOD=""
+_sa_resolve_cached() {
+    local key="$1|${2:-}"
+    if [ -z "${SA_SAFE_CACHE[$key]+x}" ]; then
+        SA_SAFE_CACHE["$key"]=$(sa_resolve_safe_version "$1" "${2:-}")
+    fi
+    SA_SAFE_VER="${SA_SAFE_CACHE[$key]%%|*}"
+    SA_SAFE_METHOD="${SA_SAFE_CACHE[$key]#*|}"
+}
+
+# Lista "pacote|maior_versão_corrigida" (1 linha por pacote)
+_sa_vuln_packages() {
+    local pkg fx
+    while read -r pkg; do
+        fx=$(awk -F'|' -v p="$pkg" '$1==p && $7!="latest" && $7!=""{print $7}' "${SA_TMP_DIR}/vulns.txt" \
+             | sort -V | tail -1)
+        echo "${pkg}|${fx:-latest}"
+    done < <(cut -d'|' -f1 "${SA_TMP_DIR}/vulns.txt" | sort -u)
+}
+
 # ================================================================
 # FASE 5 — APLICAÇÃO DE CORREÇÕES COM PINNING
 # Melhoria 3+4: aplica versão específica após simulação bem-sucedida
@@ -757,36 +763,30 @@ sa_resolve_safe_version() {
 sa_apply_fixes() {
     local dry_run="${1:-false}"
     local fixes_file="${SA_TMP_DIR}/fixes_to_apply.txt"
-    > "$fixes_file"
+    : > "$fixes_file"
 
     _sa_log "STEP" "Preparando lista de correções com versão segura..."
 
-    # Monta lista de pacotes vulneráveis com versão segura resolvida
-    if [ -f "${SA_TMP_DIR}/vulns.txt" ]; then
-        while IFS='|' read -r pkg_name cve_id source severity cvss installed_version fixed_version origin; do
+    if [ -s "${SA_TMP_DIR}/vulns.txt" ]; then
+        local pkg_name fixed_version
+        while IFS='|' read -r pkg_name fixed_version; do
             [ -z "$pkg_name" ] && continue
+            _sa_resolve_cached "$pkg_name" "$fixed_version"
+            local safe_ver="$SA_SAFE_VER" safe_method="$SA_SAFE_METHOD"
 
-            # Resolve versão segura (Melhoria 3)
-            local safe_info safe_ver safe_method
-            safe_info=$(sa_resolve_safe_version "$pkg_name" "$fixed_version")
-            safe_ver=$(echo "$safe_info"    | cut -d'|' -f1)
-            safe_method=$(echo "$safe_info" | cut -d'|' -f2)
-
-            # Simula antes de planejar (Melhoria 4)
             local stability_info stability_risk sim_issue
             stability_info=$(sa_analyze_stability "$pkg_name" "$safe_ver")
             stability_risk=$(echo "$stability_info" | cut -d'|' -f2)
             sim_issue=$(echo "$stability_info"      | cut -d'|' -f3)
 
             if [ "$stability_risk" = "CRITICAL" ] || [ "$sim_issue" = "CONFLICT_DETECTED" ]; then
-                _sa_log "WARN" "  PULANDO ${pkg_name}: simulação detectou conflito — ${sim_issue}"
+                _sa_log "WARN" "  PULANDO ${pkg_name}: simulação detectou conflito — $(echo "$stability_info" | cut -d'|' -f4)"
                 SA_SKIPPED=$(( SA_SKIPPED + 1 ))
                 echo "${pkg_name}|${safe_ver}|SKIPPED|${sim_issue}" >> "$fixes_file"
                 continue
             fi
-
             echo "${pkg_name}|${safe_ver}|${safe_method}|${stability_risk}" >> "$fixes_file"
-        done < "${SA_TMP_DIR}/vulns.txt"
+        done < <(_sa_vuln_packages)
     fi
 
     if [ ! -s "$fixes_file" ]; then
@@ -807,14 +807,14 @@ sa_apply_fixes() {
         case "$SA_PKG" in
             apt)
                 local install_target
-                if [ "$safe_ver" = "latest" ] || [ "$method" = "latest_available" ]; then
+                if [ "$safe_ver" = "latest" ] || [ "$method" = "latest_available" ] || [ -z "$safe_ver" ]; then
                     install_target="$pkg_name"
                 else
                     install_target="${pkg_name}=${safe_ver}"
                 fi
 
                 _sa_log "INFO" "  Instalando: ${install_target} (${method})..."
-                if DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y \
                     -o Dpkg::Options::="--force-confdef" \
                     -o Dpkg::Options::="--force-confold" \
                     "$install_target" >> "$SA_LOG_FILE" 2>&1; then
@@ -822,7 +822,9 @@ sa_apply_fixes() {
                     SA_UPDATED=$(( SA_UPDATED + 1 ))
                 else
                     _sa_log "WARN" "  ⚠️  Falha ao instalar ${install_target} — tentando versão mais recente..."
-                    if DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
+                    if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y \
+                        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+                        "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
                         _sa_log "OK"   "  ✅ ${pkg_name} atualizado (versão mais recente)"
                         SA_UPDATED=$(( SA_UPDATED + 1 ))
                     else
@@ -831,16 +833,9 @@ sa_apply_fixes() {
                     fi
                 fi
                 ;;
-            dnf)
-                if dnf upgrade -y "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
-                    _sa_log "OK" "  ✅ ${pkg_name} atualizado"
-                    SA_UPDATED=$(( SA_UPDATED + 1 ))
-                else
-                    SA_SKIPPED=$(( SA_SKIPPED + 1 ))
-                fi
-                ;;
-            yum)
-                if yum update -y "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
+            dnf|yum)
+                local mgr_cmd=(dnf upgrade -y); [ "$SA_PKG" = yum ] && mgr_cmd=(yum update -y)
+                if "${mgr_cmd[@]}" "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
                     _sa_log "OK" "  ✅ ${pkg_name} atualizado"
                     SA_UPDATED=$(( SA_UPDATED + 1 ))
                 else
@@ -850,75 +845,68 @@ sa_apply_fixes() {
         esac
     done < "$fixes_file"
 
-    # Remove orfãos que possam ter vulnerabilidades
-    if [ "$dry_run" = false ] && [ "$SA_PKG" = "apt" ]; then
-        _sa_log "STEP" "Removendo pacotes orfãos..."
-        apt-get autoremove -y >> "$SA_LOG_FILE" 2>&1 || true
-    fi
+    # `apt-get autoremove -y` removido daqui: remover pacotes durante uma
+    # correção de segurança automática pode tirar kernels/dependências em uso.
+    # A limpeza continua disponível no system_manager (opção explícita).
 }
 
 # ================================================================
-# FASE 6 — CICLO RECURSIVO DE MELHORIA
+# FASE 6 — CICLO DE VERIFICAÇÃO (iterativo, respeita dry-run)
 # ================================================================
 
 sa_recursive_cycle() {
-    SA_RECURSIVE_CYCLE=$(( SA_RECURSIVE_CYCLE + 1 ))
-    _sa_log "AUDIT" "=== Ciclo recursivo #${SA_RECURSIVE_CYCLE}/${SA_RECURSIVE_MAX} ==="
+    local dry_run="${1:-false}"
+    local prev="" remaining_list remaining
+    echo "not_run" > "${SA_TMP_DIR}/recursive_status.txt"
 
-    if [ "$SA_RECURSIVE_CYCLE" -gt "$SA_RECURSIVE_MAX" ]; then
-        _sa_log "OK" "Máximo de ciclos atingido. Sistema estável."
-        echo "max_cycles_reached" > "${SA_TMP_DIR}/recursive_status.txt"
+    if [ "$dry_run" = true ]; then
+        _sa_log "INFO" "[DRY-RUN] Ciclo de verificação ignorado (nada foi instalado)."
+        echo "dry_run" > "${SA_TMP_DIR}/recursive_status.txt"
         return 0
     fi
 
-    # Re-verifica pacotes vulneráveis após as correções
-    local recheck="${SA_TMP_DIR}/vulns_recheck.txt"
-    > "$recheck"
+    while [ "$SA_RECURSIVE_CYCLE" -lt "$SA_RECURSIVE_MAX" ]; do
+        SA_RECURSIVE_CYCLE=$(( SA_RECURSIVE_CYCLE + 1 ))
+        _sa_log "AUDIT" "=== Ciclo #${SA_RECURSIVE_CYCLE}/${SA_RECURSIVE_MAX} ==="
 
-    case "$SA_PKG" in
-        apt)
-            apt-get -s dist-upgrade 2>/dev/null \
-                | grep "^Inst" | grep -i "security" \
-                | awk '{print $2}' > "$recheck" || true
-            ;;
-        dnf)
-            dnf check-update --security --quiet 2>/dev/null \
-                | grep -v "^$\|^Last\|^Loaded" \
-                | awk '{print $1}' > "$recheck" || true
-            ;;
-    esac
+        case "$SA_PKG" in
+            apt) remaining_list=$(apt-get -s dist-upgrade 2>/dev/null \
+                    | grep -i "^Inst.*security" | awk '{print $2}' | sort -u || true) ;;
+            dnf) remaining_list=$(dnf check-update --security --quiet 2>/dev/null \
+                    | awk 'NF>=3 && $1 ~ /\./{print $1}' | sort -u || true) ;;
+            *)   remaining_list="" ;;
+        esac
+        remaining=$(printf '%s' "$remaining_list" | grep -c . || true)
 
-    local remaining
-    remaining=$(wc -l < "$recheck")
+        if [ "$remaining" -eq 0 ]; then
+            _sa_log "OK" "Ciclo #${SA_RECURSIVE_CYCLE}: sem atualizações de segurança pendentes."
+            echo "converged" > "${SA_TMP_DIR}/recursive_status.txt"
+            return 0
+        fi
+        # Sem progresso (mesma lista do ciclo anterior): pare, não repita.
+        if [ "$remaining_list" = "$prev" ]; then
+            _sa_log "WARN" "Ciclo #${SA_RECURSIVE_CYCLE}: sem progresso — ${remaining} pacote(s) não puderam ser atualizados (held back/conflito)."
+            echo "stalled:${remaining}" > "${SA_TMP_DIR}/recursive_status.txt"
+            return 0
+        fi
+        prev="$remaining_list"
 
-    if [ "$remaining" -eq 0 ]; then
-        _sa_log "OK" "Ciclo #${SA_RECURSIVE_CYCLE}: sistema convergiu — sem vulnerabilidades residuais."
-        echo "converged" > "${SA_TMP_DIR}/recursive_status.txt"
-        return 0
-    fi
+        _sa_log "WARN" "Ciclo #${SA_RECURSIVE_CYCLE}: ${remaining} pacote(s) pendente(s) — reaplicando."
+        echo "pending:${remaining}" > "${SA_TMP_DIR}/recursive_status.txt"
 
-    _sa_log "WARN" "Ciclo #${SA_RECURSIVE_CYCLE}: ${remaining} pacote(s) ainda vulnerável(is) — re-aplicando correções."
-    echo "pending:${remaining}" > "${SA_TMP_DIR}/recursive_status.txt"
-
-    # Atualiza lista de vulneráveis e aplica nova rodada
-    cp "$recheck" "${SA_TMP_DIR}/vulns_residual.txt"
-    while IFS= read -r pkg_name; do
-        local safe_info safe_ver
-        safe_info=$(sa_resolve_safe_version "$pkg_name" "")
-        safe_ver=$(echo "$safe_info" | cut -d'|' -f1)
-        echo "${pkg_name}|${safe_ver}|latest_security_repo|LOW" >> "${SA_TMP_DIR}/fixes_residual.txt"
-    done < "$recheck"
-
-    if [ -s "${SA_TMP_DIR}/fixes_residual.txt" ]; then
-        while IFS='|' read -r pkg_name safe_ver method risk; do
-            if [ "$SA_PKG" = "apt" ]; then
-                DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_name" >> "$SA_LOG_FILE" 2>&1 && \
-                    _sa_log "OK" "  ✅ ${pkg_name} corrigido no ciclo #${SA_RECURSIVE_CYCLE}" || true
+        local pkg_name
+        while IFS= read -r pkg_name; do
+            [ -z "$pkg_name" ] && continue
+            [ "$SA_PKG" = "apt" ] || continue
+            if DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y \
+                -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+                "$pkg_name" >> "$SA_LOG_FILE" 2>&1; then
+                _sa_log "OK" "  ✅ ${pkg_name} corrigido no ciclo #${SA_RECURSIVE_CYCLE}"
             fi
-        done < "${SA_TMP_DIR}/fixes_residual.txt"
-    fi
-
-    sa_recursive_cycle
+        done <<< "$remaining_list"
+    done
+    _sa_log "WARN" "Máximo de ${SA_RECURSIVE_MAX} ciclos atingido sem convergência total."
+    echo "max_cycles_reached" > "${SA_TMP_DIR}/recursive_status.txt"
 }
 
 # ================================================================
@@ -941,20 +929,26 @@ sa_generate_report() {
     report_ts=$(date '+%d/%m/%Y às %H:%M:%S')
 
     # Recalcula contadores finais a partir dos arquivos
-    SA_VULNERABLE=$(wc -l < "${SA_TMP_DIR}/vulns.txt" 2>/dev/null || echo 0)
-    SA_CRITICAL=$(grep -c "|CRITICAL|" "${SA_TMP_DIR}/vulns.txt" 2>/dev/null || true)
-    SA_CRITICAL=${SA_CRITICAL:-0}
-    SA_HIGH=$(grep -c "|HIGH|"     "${SA_TMP_DIR}/vulns.txt" 2>/dev/null || true)
-    SA_HIGH=${SA_HIGH:-0}
+    # Contagens por PACOTE (maior severidade do pacote), não por linha de CVE
+    SA_VULNERABLE=$(cut -d'|' -f1 "${SA_TMP_DIR}/vulns.txt" 2>/dev/null | sort -u | wc -l)
+    read -r SA_CRITICAL SA_HIGH < <(awk -F'|' '
+        function r(x){return x=="CRITICAL"?4:x=="HIGH"?3:x=="MEDIUM"?2:1}
+        {if(r($4)>m[$1])m[$1]=r($4)}
+        END{for(k in m){if(m[k]==4)c++; else if(m[k]==3)h++} print c+0, h+0}' \
+        "${SA_TMP_DIR}/vulns.txt" 2>/dev/null) || true
+    SA_CRITICAL=${SA_CRITICAL:-0}; SA_HIGH=${SA_HIGH:-0}
 
-    # Score de risco
-    local score=0
-    score=$(( score + SA_CRITICAL  * 25 ))
-    score=$(( score + SA_HIGH      * 15 ))
-    score=$(( score + SA_VULNERABLE * 5 ))
+    # Score de risco: peso por severidade; "apenas desatualizado" pesa pouco e
+    # tem teto (antes 25 pacotes desatualizados já davam risco MÉDIO).
+    local score=0 outdated_pts=$(( SA_OUTDATED / 5 ))
+    [ "$outdated_pts" -gt 10 ] && outdated_pts=10
+    score=$(( score + SA_CRITICAL * 25 ))
+    score=$(( score + SA_HIGH     * 10 ))
+    score=$(( score + (SA_VULNERABLE - SA_CRITICAL - SA_HIGH) * 3 ))
     score=$(( score + SA_DEPRECATED * 3 ))
-    score=$(( score + SA_OUTDATED       ))
+    score=$(( score + outdated_pts ))
     [ "$score" -gt 100 ] && score=100
+    [ "$score" -lt 0 ] && score=0
 
     local risk_level risk_desc
     if   [ "$score" -ge 75 ]; then risk_level="🔴 CRÍTICO"; risk_desc="Vulnerabilidades críticas — ação imediata necessária."
@@ -976,7 +970,7 @@ sa_generate_report() {
 > **Sistema:** ${os_info}
 > **Kernel:** \`${kernel}\`
 > **Gerenciador:** \`${pkg_mgr}\`
-> **Fontes CVE:** Gerenciador nativo · OSV.dev · $(grep -q "ubuntu" /etc/os-release 2>/dev/null && echo "Ubuntu USN" || echo "Debian Security Tracker")
+> **Fontes CVE:** Gerenciador nativo · OSV.dev
 > **Ciclos recursivos:** ${SA_RECURSIVE_CYCLE} de ${SA_RECURSIVE_MAX}
 
 ---
@@ -987,9 +981,9 @@ sa_generate_report() {
 |---------|-------|
 | Total de pacotes analisados | **${SA_TOTAL}** |
 | Pacotes desatualizados | **${SA_OUTDATED}** |
-| Pacotes vulneráveis (CVE) | **${SA_VULNERABLE}** |
-| Vulnerabilidades críticas (CVSS ≥ 9.0) | **${SA_CRITICAL}** |
-| Vulnerabilidades altas (CVSS ≥ 7.0) | **${SA_HIGH}** |
+| Pacotes vulneráveis | **${SA_VULNERABLE}** (${SA_CVES:-0} advisory/CVE no total) |
+| Pacotes com severidade crítica (CVSS ≥ 9.0) | **${SA_CRITICAL}** |
+| Pacotes com severidade alta (CVSS ≥ 7.0) | **${SA_HIGH}** |
 | Pacotes EOL / depreciados | **${SA_DEPRECATED}** |
 | Correções aplicadas | **${SA_UPDATED}** |
 | Pacotes ignorados (risco de conflito) | **${SA_SKIPPED}** |
@@ -1022,10 +1016,8 @@ EOF
             esac
 
             # Resolve versão segura para o relatório
-            local safe_info safe_ver safe_method
-            safe_info=$(sa_resolve_safe_version "$pkg_name" "$fixed_version")
-            safe_ver=$(echo "$safe_info"    | cut -d'|' -f1)
-            safe_method=$(echo "$safe_info" | cut -d'|' -f2)
+            _sa_resolve_cached "$pkg_name" "$fixed_version"
+            local safe_ver="$SA_SAFE_VER" safe_method="$SA_SAFE_METHOD"
 
             local safe_display="${safe_ver}"
             [ "$safe_method" = "pinned_to_fix" ] && safe_display="\`${safe_ver}\` _(fix exato)_"
@@ -1078,7 +1070,7 @@ EOF
     cat >> "$SA_REPORT_FILE" << 'EOF'
 ## 📦 Pacotes Desatualizados
 
-> Análise de estabilidade inclui simulação de upgrade (`apt-get -s`) para detectar conflitos reais.
+> Estabilidade: dependentes instalados + simulação única de `apt-get -s dist-upgrade` (pacotes _kept back_ = conflito).
 
 | Pacote | Nova Versão | Dependentes | Risco | Simulação | Recomendação |
 |--------|------------|------------|-------|-----------|-------------|
@@ -1089,12 +1081,17 @@ EOF
     else
         local count=0 total
         total=$(wc -l < "${SA_TMP_DIR}/outdated.txt")
+        sa_prepare_bulk_stability
         while IFS=$'\t' read -r pkg_name new_version _; do
             count=$(( count + 1 ))
             _sa_progress "$count" "$total" "Analisando estabilidade"
 
             local stab_info n_dep risk sim_issue
-            stab_info=$(sa_analyze_stability "$pkg_name" "$new_version")
+            if [ "$SA_PKG" = "apt" ]; then
+                stab_info=$(sa_analyze_stability_bulk "$pkg_name")
+            else
+                stab_info=$(sa_analyze_stability "$pkg_name" "$new_version")
+            fi
             n_dep=$(echo "$stab_info"    | cut -d'|' -f1)
             risk=$(echo "$stab_info"     | cut -d'|' -f2)
             sim_issue=$(echo "$stab_info"| cut -d'|' -f3)
@@ -1147,18 +1144,54 @@ EOF
 
     # ---------- HARDENING CHECKLIST ----------
     local ssh_root="⚠️ Não verificado" ssh_passwd="⚠️ Não verificado" fw_status="⚠️ Não verificado"
+    local nopasswd="✅ Nenhum" ports="⚠️ ss indisponível" reboot_st="✅ Não requerido" nr_st="⚠️ needrestart ausente"
+    local unattended="⚠️ Não verificado"
 
-    if [ -f /etc/ssh/sshd_config ]; then
-        grep -q "^PermitRootLogin no"          /etc/ssh/sshd_config 2>/dev/null \
-            && ssh_root="✅ Desabilitado"   || ssh_root="⚠️ Verificar PermitRootLogin"
-        grep -q "^PasswordAuthentication no"   /etc/ssh/sshd_config 2>/dev/null \
-            && ssh_passwd="✅ Apenas chaves SSH" || ssh_passwd="⚠️ Senha habilitada"
+    # Configuração EFETIVA do sshd (-T) — considera Include, sshd_config.d e Match
+    if command -v sshd >/dev/null 2>&1 && sshd -T >/dev/null 2>&1; then
+        local sshcfg; sshcfg=$(sshd -T 2>/dev/null)
+        local v
+        v=$(awk '$1=="permitrootlogin"{print $2}' <<< "$sshcfg")
+        case "$v" in
+            no) ssh_root="✅ Desabilitado" ;;
+            prohibit-password|without-password) ssh_root="🟡 Apenas chave (prohibit-password)" ;;
+            *)  ssh_root="🔴 Habilitado (${v})" ;;
+        esac
+        v=$(awk '$1=="passwordauthentication"{print $2}' <<< "$sshcfg")
+        [ "$v" = "no" ] && ssh_passwd="✅ Apenas chaves SSH" || ssh_passwd="🔴 Senha habilitada"
+    elif [ -f /etc/ssh/sshd_config ]; then
+        ssh_root="⚠️ sshd -T indisponível — verificar manualmente"
+        ssh_passwd="$ssh_root"
     fi
 
     if   command -v ufw >/dev/null 2>&1; then
-        ufw status 2>/dev/null | grep -q "active" && fw_status="✅ UFW ativo" || fw_status="🔴 UFW inativo"
+        # '^Status: active' — o antigo grep "active" também casava "inactive"
+        ufw status 2>/dev/null | grep -q '^Status: active' && fw_status="✅ UFW ativo" || fw_status="🔴 UFW inativo"
     elif command -v firewall-cmd >/dev/null 2>&1; then
-        firewall-cmd --state 2>/dev/null | grep -q "running" && fw_status="✅ firewalld ativo" || fw_status="🔴 firewalld inativo"
+        firewall-cmd --state 2>/dev/null | grep -qx "running" && fw_status="✅ firewalld ativo" || fw_status="🔴 firewalld inativo"
+    elif command -v nft >/dev/null 2>&1; then
+        [ "$(nft list ruleset 2>/dev/null | wc -l)" -gt 0 ] && fw_status="🟡 nftables com regras" || fw_status="🔴 nftables sem regras"
+    fi
+
+    local nc
+    nc=$(grep -rhE '^[^#]*NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null | wc -l)
+    [ "$nc" -gt 0 ] && nopasswd="⚠️ ${nc} regra(s) NOPASSWD"
+
+    if command -v ss >/dev/null 2>&1; then
+        local np; np=$(ss -H -tuln 2>/dev/null | awk '$5 ~ /^(0\.0\.0\.0|\[::\]|\*):/' | wc -l)
+        ports="${np} porta(s) escutando em todas as interfaces"
+    fi
+
+    [ -f /var/run/reboot-required ] && reboot_st="🟠 Reinício necessário (kernel/libs atualizados)"
+    if command -v needrestart >/dev/null 2>&1; then
+        local nr; nr=$(needrestart -b 2>/dev/null | grep -c '^NEEDRESTART-SVC' || true)
+        [ "${nr:-0}" -gt 0 ] && nr_st="🟠 ${nr} serviço(s) usando libs antigas" || nr_st="✅ Nenhum"
+    fi
+
+    if [ "$SA_PKG" = "apt" ]; then
+        if [ -f /etc/apt/apt.conf.d/20auto-upgrades ] && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades; then
+            unattended="✅ Habilitado"
+        else unattended="⚠️ Desabilitado"; fi
     fi
 
     cat >> "$SA_REPORT_FILE" << EOF
@@ -1166,12 +1199,15 @@ EOF
 
 | Item | Status | Detalhe |
 |------|--------|---------|
-| SSH Root Login | ${ssh_root} | /etc/ssh/sshd_config → PermitRootLogin |
+| SSH Root Login | ${ssh_root} | \`sshd -T\` → permitrootlogin |
 | SSH Autenticação | ${ssh_passwd} | Preferir chave pública sobre senha |
 | Firewall | ${fw_status} | UFW / firewalld / nftables |
-| sudo NOPASSWD | ⚠️ Revisar | \`grep -r NOPASSWD /etc/sudoers*\` |
+| sudo NOPASSWD | ${nopasswd} | \`grep -r NOPASSWD /etc/sudoers*\` |
+| Portas expostas | ${ports} | \`ss -tulnp\` |
+| Reinício pendente | ${reboot_st} | /var/run/reboot-required |
+| Serviços com libs antigas | ${nr_st} | \`needrestart -b\` |
+| Atualizações automáticas | ${unattended} | unattended-upgrades |
 | Política de senha | ⚠️ Revisar | /etc/pam.d/common-password |
-| Serviços expostos | ⚠️ Revisar | \`ss -tulnp\` |
 
 ---
 
@@ -1187,7 +1223,7 @@ EOF
 
 ---
 *Gerado pelo Linux System Manager — security_audit.sh v2.0*
-*CVE data: OSV.dev · $(grep -q ubuntu /etc/os-release 2>/dev/null && echo "Ubuntu USN" || echo "Debian Security Tracker") · EOL: endoflife.date*
+*CVE data: advisories nativos · OSV.dev · EOL: endoflife.date*
 EOF
 
     _sa_log "OK" "Relatório salvo: ${_BOLD}${SA_REPORT_FILE}${_NC}"
@@ -1265,7 +1301,8 @@ sa_run_audit() {
 
     # Reinicia contadores para permitir múltiplas execuções na mesma sessão
     SA_TOTAL=0; SA_OUTDATED=0; SA_VULNERABLE=0; SA_CRITICAL=0
-    SA_HIGH=0;  SA_DEPRECATED=0; SA_UPDATED=0;  SA_SKIPPED=0
+    SA_HIGH=0;  SA_DEPRECATED=0; SA_UPDATED=0;  SA_SKIPPED=0; SA_CVES=0
+    SA_SAFE_CACHE=()
     SA_RECURSIVE_CYCLE=0
     SA_REPORT_DATE=$(date '+%Y%m%d_%H%M%S')
     SA_REPORT_FILE="${SA_AUDIT_DIR}/security_report_${SA_REPORT_DATE}.md"
@@ -1303,7 +1340,7 @@ sa_run_audit() {
 
         echo ""
         _sa_log "STEP" "━━━ FASE 5: Ciclo Recursivo de Verificação ━━━"
-        sa_recursive_cycle
+        sa_recursive_cycle "$dry_run"
     fi
 
     # --- FASE 6: Relatório ---
